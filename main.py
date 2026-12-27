@@ -1,12 +1,18 @@
-from machine import UART, Pin
+from machine import UART, Pin, WDT
 import time
 import binascii
 import network
+import gc
 from simple import MQTTClient
 import onewire, ds18x20
 
-# contains the local WIFI credentials
+# Contains the local WIFI credentials
 import credentials
+
+# Global instances for WIFI, MQTT and watchdog
+wlan = network.WLAN(network.STA_IF)
+mqtt_client = None
+wdt = None
 
 
 # === get_topic_name ==============================================================================
@@ -90,7 +96,7 @@ def get_data_ultramess(which):
         mqtt_publish(get_topic_name(which), '\0')
     else:
         # debug output (hex dump) of received data
-        print(f'user data bytes: {binascii.hexlify(bytearray(answer), " ")}')
+#        print(f'user data bytes: {binascii.hexlify(bytearray(answer), " ")}')
         mqtt_publish(get_topic_name(which), answer)
 
     # 2.7.2: do deselection
@@ -116,7 +122,8 @@ def get_data_logarex(ser, which):
         mqtt_publish(which, '\0')
     else:
         # debug output (hex dump) of received data
-        mqtt_publish(which, result)
+#        print (f"{len(result)} bytes of obis data")
+        mqtt_publish(which, binascii.hexlify(result, " ").decode())
 
     # return bytes received
     return result
@@ -133,18 +140,19 @@ def get_temperature():
         return None
     else:
         for rom in roms:
-            mqtt_publish(f'temperature/{binascii.hexlify (rom).decode("utf-8")}', str(sensors.read_temp(rom)))
+            mqtt_publish(f'temperature/{binascii.hexlify(rom).decode("utf-8")}', str(sensors.read_temp(rom)))
             return rom
-       
+
 
 # === wlan_connect ================================================================================
 def wlan_connect():
-    wlan = network.WLAN(network.STA_IF)
     if not wlan.isconnected():
         print(f'Establishing WLAN connection to: {wlanSSID}')
         wlan.active(True)
         wlan.connect(wlanSSID, wlanPW)
         for i in range(10):
+            if wdt is not None:
+                wdt.feed()
             if wlan.status() < 0 or wlan.status() >= 3:
                 break
             time.sleep(1)
@@ -156,25 +164,53 @@ def wlan_connect():
 
 # === mqtt_connect ================================================================================
 def mqtt_connect():
-    if mqttUser != '' and mqttPW != '':
-        print(f'Connect to MQTT broker {mqttBroker} as client {mqttClient} with user {mqttUser}.')
-        client = MQTTClient(mqttClient, mqttBroker, user=mqttUser, password=mqttPW)
-    else:
-        print(f'Connect to MQTT broker {mqttBroker} as client {mqttClient}.')
-        client = MQTTClient(mqttClient, mqttBroker)
-    client.connect()
-    print('Success.')
-    return client
+    global mqtt_client
+    try:
+        if mqtt_client is not None:
+            try:
+                mqtt_client.disconnect()
+            except Exception:
+                pass
+            mqtt_client = None
+            gc.collect()
+
+        if mqttUser != '' and mqttPW != '':
+            print(f'Connect to MQTT broker {mqttBroker} as client {mqttClient} with user {mqttUser}.')
+            client = MQTTClient(mqttClient, mqttBroker, user=mqttUser, password=mqttPW, keepalive=60)
+        else:
+            print(f'Connect to MQTT broker {mqttBroker} as client {mqttClient}.')
+            client = MQTTClient(mqttClient, mqttBroker, keepalive=60)
+        client.connect()
+        print('Success.')
+        mqtt_client = client
+        return True
+    except Exception as e:
+        print(f'MQTT connect failed: {e}')
+        mqtt_client = None
+        return False
 
 
 # === mqtt_publish ================================================================================
 def mqtt_publish(which, data):
+    global mqtt_client
+    if not wlan.isconnected():
+        return
+
+    # Reconnect if there is no active connection
+    if mqtt_client is None:
+        if not mqtt_connect():
+            return
+
     try:
-        client = mqtt_connect()
-        client.publish(f'{mqttTopic}{which}', data)
-        client.disconnect()
+        mqtt_client.publish(f'{mqttTopic}{which}', data)
     except OSError:
-        pass
+        # Upon connection loss try to reconnect and resend once
+        print('MQTT connection lost, reconnecting...')
+        if mqtt_connect():
+            try:
+                mqtt_client.publish(f'{mqttTopic}{which}', data)
+            except OSError:
+                mqtt_client = None
 
 
 # === main ========================================================================================
@@ -192,25 +228,61 @@ mqttUser = 'mqttuser'
 mqttPW = ''
 mqttTopic = '/utilities/'
 
-# Establish connection
+# Establish initial connections
 wlan_connect()
+if wlan.isconnected():
+    mqtt_connect()
 
 # 9600, 7E1 for Logarex LK13B
-ser_logarex = UART(1, baudrate=9600, bits=7, parity=1, stop=1, tx=Pin(4), rx=Pin(5), rxbuf=6144, timeout_char=500)
+# ser_logarex = UART(1, baudrate=9600, bits=7, parity=1, stop=1, tx=Pin(4), rx=Pin(5), rxbuf=6144, timeout_char=500)
+
+# 9600, 8N1 for EFR SGM-D4-A920N
+# ser_logarex = UART(1, baudrate=9600, bits=8, parity=None, stop=1, tx=Pin(4), rx=Pin(5), invert=UART.INV_RX, rxbuf=6144, timeout_char=500)
+ser_logarex = UART(1, baudrate=9600, bits=8, parity=None, stop=1, tx=Pin(4), rx=Pin(5), rxbuf=6144, timeout_char=500)
+
+# Remember start time to start watchdog after 5 minutes (300.000 ms)
+start_time = time.ticks_ms()
 
 while True:
-    print('\nReading #0')
+    # Start watchdog 5 minutes (300.000 ms) after start, if not yet active
+    if wdt is None and time.ticks_diff(time.ticks_ms(), start_time) >= 300000:
+        print('5 minutes elapsed. Enabling Watchdog Timer (8000 ms)...')
+        wdt = WDT(timeout=8000)
+
+    if wdt is not None:
+        wdt.feed()
+
+    # Check WIFI connection and reconnect if it was lost
+    if not wlan.isconnected():
+        print('WLAN disconnected, attempting reconnect...')
+        wlan_connect()
+        if wlan.isconnected():
+            mqtt_connect()
+
+#    print('\nReading #0')
     result = get_data_ultramess(0)
+    if wdt is not None:
+        wdt.feed()
 
-    print('\nReading #1')
+#    print('\nReading #1')
     result = get_data_ultramess(1)
+    if wdt is not None:
+        wdt.feed()
 
-    # electric power is on a different UART
-    print('Reading Logarex')
+    # Electric power is on a different UART
+#    print('Reading Logarex')
     result = get_data_logarex(ser_logarex, 'electricity')
-    
-    print('Reading temperature')
-    result = get_temperature()
+    if wdt is not None:
+        wdt.feed()
 
-    print('Pausing ...')
+#    print('Reading temperature')
+    result = get_temperature()
+    if wdt is not None:
+        wdt.feed()
+
+    # Cleanup working memory to avoid fragmentation and memory leaks
+    gc.collect()
+
+#    print('Pausing ...')
     time.sleep(0.25)
+
