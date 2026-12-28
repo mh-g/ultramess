@@ -4,7 +4,7 @@ Program to access two Ultramess (Sharky 775) and one EFR SGM-D4 smart meter via 
 System environment:
 - Raspberry Pico W
 - Micropython
-- dual optical ZVEI interfaces (model Volkszähler, search for "Lesekopf Hichi" on Ebay, or https://www.ebay.de/itm/285350331996)
+- dual optical ZVEI interfaces (model Volkszähler, search for "Lesekopf Hichi" on Ebay, or https://www.ebay.de/itm/285350331996) (located as in pictures below.jpg and top.jpg)
 
 Wiring diagram:
 - Pico W pin <-> external
