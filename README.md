@@ -18,7 +18,7 @@ Wiring diagram:
 - 36 (3V3OUT) <-> Volkszähler #0, VCC, and Volkszähler #1, VCC, and Volkszähler #2, VCC
 
 Relevant documentation:
-- https://www.molline.de/fileadmin/content/content/Bilder/produkte_waerme_kaelte/Kompakt_Ultraschall/Ultramess_H_Waermezaehler/M-Bus_Protokoll_Ultramess_H.pdf
+- https://www.mikrocontroller.net/attachment/607990/SHARKY_775_Kommunikationsbeschreibung.pdf
   - (Though it is not really sufficient to implement on its own.)
 - https://github.com/ganehag/pyMeterBus to do the parsing of the received data
 
